@@ -10,6 +10,7 @@ const state = {
   queryArtifact: "",
   dismissedOps: new Set(),
   loggedBootNotes: new Set(),
+  queue: { preview: null, previewText: "", gateOpen: true },
 };
 
 /* ------------------------------------------------------------------ utils */
@@ -293,6 +294,7 @@ async function refreshState() {
     renderOpPanel(snap);
     renderOpsTable(snap.ops);
     renderRetireGate(snap);
+    renderQueueGate(snap);
     $("#data-dir-line").textContent = `data_dir: ${snap.data_dir}`;
     $("#footer-time").textContent = `服务端时间 ${snap.server_time}`;
     const dot = $("#health-dot");
@@ -464,6 +466,7 @@ async function submitReport(payload, { isReplay = false } = {}) {
     // 新事件成功后换一个 ID，方便连续上报；重放时保留原 ID。
     if (!isReplay && !r.duplicate) $("#report-event-id").value = randomEventId();
     refreshData();
+    markQueueLedgerChanged(r.duplicate ? "同 event_id 重放确认" : `上报 ${r.event_id} 已入账`);
     return r;
   } catch (err) {
     if (err.status === 503 && err.data && err.data.code === "SWITCH_IN_PROGRESS") {
@@ -530,6 +533,326 @@ async function retireAction(action, opId, btn) {
   }
 }
 
+/* ------------------------------------------------------------ legacy queue */
+// 示例队列：前 6 条与「生成示例流量」的固定 event_id/载荷完全一致
+// （seed 使用固定随机种子，字节数可复现），先种示例流量再核对可看到“已到账”。
+const QUEUE_SAMPLE = [
+  { event_id: "evt-seed-001-ci-build-1024", entry: "a", artifact: "ci-artifact/app-linux-x64.tar.gz", bytes: 18477761, note: "示例流量" },
+  { event_id: "evt-seed-002-ci-build-1024", entry: "b", artifact: "ci-artifact/app-linux-arm64.tar.gz", bytes: 17914259, note: "示例流量" },
+  { event_id: "evt-seed-003-ci-build-1025", entry: "a", artifact: "ci-artifact/sdk.zip", bytes: 4161026, note: "示例流量" },
+  { event_id: "evt-seed-004-ci-build-1026", entry: "b", artifact: "ci-artifact/frontend-dist.tar.gz", bytes: 2856224, note: "示例流量" },
+  { event_id: "evt-seed-005-ci-cache", entry: "a", artifact: "ci-cache/node-modules.tar.zst", bytes: 96460857, note: "示例流量" },
+  { event_id: "evt-seed-006-ci-cache", entry: "b", artifact: "ci-cache/pypi-wheels.tar.zst", bytes: 61176753, note: "示例流量" },
+  // 未到账 + 队列内同号同值副本（应保留第一条、折叠副本）
+  { event_id: "evt-legacy-001", entry: "a", artifact: "ci-build-1024/app-linux-x64.tar.gz", bytes: 18432000 },
+  { event_id: "evt-legacy-001", entry: "a", artifact: "ci-build-1024/app-linux-x64.tar.gz", bytes: 18432000, note: "重复粘贴" },
+  { event_id: "evt-legacy-002", entry: "b", artifact: "ci-cache/node-modules.tar.zst", bytes: 96500000 },
+  // 队列内同号异值冲突
+  { event_id: "evt-legacy-conflict", entry: "a", artifact: "ci-build-1025/sdk.zip", bytes: 4210000 },
+  { event_id: "evt-legacy-conflict", entry: "b", artifact: "ci-build-1025/sdk.zip", bytes: 4209999 },
+  // 与台账同号异值：可在①区用 event_id=evt-ledger-mismatch、bytes=500 上报后重新核对
+  { event_id: "evt-ledger-mismatch", entry: "a", artifact: "ci-build-1026/frontend-dist.tar.gz", bytes: 999 },
+];
+
+function parseQueueText() {
+  const text = $("#queue-input").value.trim();
+  if (!text) throw new Error("请先粘贴遗留队列 JSON 数组");
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch (e) {
+    throw new Error(`JSON 解析失败：${e.message}`);
+  }
+  const arr = Array.isArray(parsed) ? parsed
+    : (parsed && Array.isArray(parsed.items) ? parsed.items : null);
+  if (!arr) throw new Error("内容必须是 JSON 数组（或 {\"items\": [...]} 包装）");
+  if (arr.length === 0) throw new Error("队列不能为空，至少需要 1 条上报请求");
+  if (arr.length > 100) throw new Error(`最多 100 条，当前粘贴了 ${arr.length} 条`);
+  return arr;
+}
+
+function showQueueError(message) {
+  const box = $("#queue-result");
+  box.hidden = false;
+  box.className = "result-box err";
+  box.textContent = `⚠ ${message}`;
+}
+
+function markQueueLedgerChanged(reason) {
+  if (!state.queue.preview) return;
+  const hint = $("#queue-stale-hint");
+  hint.hidden = false;
+  hint.textContent = `台账在最近一次预览后发生变化（${reason}）。建议重新点「核对预览」刷新结论；直接点「下载补报清单」时，服务端也会用 A/B 两库最新同一时点数据重新核对，自动剔除已到账项与冲突项。`;
+}
+
+function renderQueueGate(snap) {
+  const open = snap.mode === "dual" && !snap.active_op;
+  state.queue.gateOpen = open;
+  const banner = $("#queue-gate-banner");
+  const textarea = $("#queue-input");
+  const previewBtn = $("#btn-queue-preview");
+  const downloadBtn = $("#btn-queue-download");
+  const copyBtn = $("#btn-queue-copy");
+  const sampleBtn = $("#btn-queue-sample");
+  const clearBtn = $("#btn-queue-clear");
+
+  textarea.disabled = !open;
+  previewBtn.disabled = !open;
+  sampleBtn.disabled = !open;
+  clearBtn.disabled = !open;
+
+  if (open) {
+    banner.hidden = true;
+    banner.classList.remove("closed");
+    banner.textContent = "";
+    downloadBtn.disabled = !state.queue.preview;
+    copyBtn.disabled = !state.queue.preview || state.queue.preview.eligible.length === 0;
+  } else {
+    banner.hidden = false;
+    banner.classList.add("closed");
+    let why;
+    if (snap.mode === "retired") {
+      why = "已有分片退役生效，当前为保留单库运行。遗留队列核对仅适用于“双分片正常读写且未发起退役”的阶段；如需演练该流程请先重置演练数据。";
+    } else if (snap.active_op) {
+      why = `存在进行中的退役操作 ${snap.active_op.id}（阶段 ${snap.active_op.phase}）。请先继续完成切换或模拟失败回滚，待双分片恢复正常读写后再核对遗留队列。`;
+    } else {
+      why = `当前路由模式为 ${snap.mode}，双分片未处于正常读写状态，暂不能核对遗留队列。`;
+    }
+    banner.textContent = "⛔ 门禁未满足：" + why;
+    downloadBtn.disabled = true;
+    copyBtn.disabled = true;
+  }
+}
+
+function renderQueueSummary(s) {
+  const box = $("#queue-summary");
+  const chip = (cls, label, value, title) => `
+    <div class="queue-stat ${cls}"${title ? ` title="${escapeHtml(title)}"` : ""}>
+      <span class="q-label">${escapeHtml(label)}</span>
+      <span class="q-value">${escapeHtml(String(value))}</span>
+    </div>`;
+  box.innerHTML =
+    chip("q-total", "队列输入（条）", s.input_count) +
+    chip("", "唯一 event_id", s.unique_event_count,
+      `队列内非首见记录 ${s.duplicate_rows_collapsed} 条（同号同值保留第一条）`) +
+    chip("q-pending", "未到账 · 可补报", s.pending_count) +
+    chip("q-arrived", "已到账", s.arrived_count) +
+    chip("q-conflict", "冲突", s.conflict_count) +
+    `<div class="queue-meta-line">核对快照时点 ${escapeHtml(s.snapshot_at)} · 只读读取分片 ${(s.read_shards || []).map(escapeHtml).join("、")} · 两库同一读事务时点 · SQLite ${escapeHtml(s.sqlite_version || "")}</div>`;
+}
+
+function renderQueueTable(items) {
+  const tbody = $("#queue-table tbody");
+  if (!items.length) {
+    tbody.innerHTML = `<tr><td colspan="7" class="muted">队列中没有可展示的编号。</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = items.map((it) => {
+    let copyCell;
+    if (it.queue_copy_count > 1) {
+      copyCell = `<span class="q-copy-cell ${it.queue_conflict ? "q-copy-bad" : ""}">
+        ${it.queue_copy_count} 条同号<br/>${it.queue_conflict ? "⚠ 同号异值" : `同值折叠 ${it.queue_copy_count - 1} 条`}
+      </span>`;
+    } else {
+      copyCell = `<span class="muted">1 条</span>`;
+    }
+    const ledgerCell = ["a", "b"].map((sh) => {
+      const m = (it.ledger_matches || []).find((o) => o.shard === sh);
+      const x = (it.ledger_mismatches || []).find((o) => o.shard === sh);
+      if (m) {
+        return `<div class="q-ledger-cell q-ledger-ok">${sh.toUpperCase()}：✅ 同值 ${Number(m.bytes).toLocaleString("en-US")}B</div>`;
+      }
+      if (x) {
+        return `<div class="q-ledger-cell q-ledger-bad">${sh.toUpperCase()}：❌ 异值 ${Number(x.bytes).toLocaleString("en-US")}B</div>`;
+      }
+      return `<div class="q-ledger-cell muted">${sh.toUpperCase()}：无此编号</div>`;
+    }).join("");
+    const reasons = (it.reasons || []).map((r) => `<div>• ${escapeHtml(r)}</div>`).join("");
+    return `<tr class="q-row-${it.status}">
+      <td class="num mono">${it.index + 1}</td>
+      <td class="mono" title="${escapeHtml(it.event_id)}">${escapeHtml(shortId(it.event_id))}</td>
+      <td>${escapeHtml(it.artifact)}</td>
+      <td class="num">${Number(it.bytes).toLocaleString("en-US")}</td>
+      <td>${copyCell}</td>
+      <td>${ledgerCell}</td>
+      <td class="q-status-cell">
+        <span class="tag tag-q-${it.status}">${escapeHtml(it.status_label)}</span>
+        <details class="q-reason-details"><summary>核对依据</summary><div class="q-detail-box">${reasons}</div></details>
+      </td>
+    </tr>`;
+  }).join("");
+}
+
+function renderQueuePreview(r) {
+  state.queue.preview = r;
+  state.queue.previewText = $("#queue-input").value;
+  $("#queue-result").hidden = true;
+  renderQueueSummary(r.summary);
+  renderQueueTable(r.items);
+  $("#queue-eligible-json").textContent = JSON.stringify(r.eligible, null, 2);
+  $("#btn-queue-download").disabled = false;
+  $("#btn-queue-copy").disabled = r.eligible.length === 0;
+  $("#queue-stale-hint").hidden = true;
+}
+
+async function queuePreview({ silent = false } = {}) {
+  const btn = $("#btn-queue-preview");
+  let items;
+  try {
+    items = parseQueueText();
+  } catch (err) {
+    showQueueError(err.message);
+    addLog(`遗留队列核对未执行：${err.message}`, "err");
+    return null;
+  }
+  btn.disabled = true;
+  const oldText = btn.textContent;
+  btn.textContent = "核对中…";
+  try {
+    const r = await api("POST", "/api/queue/preview", items);
+    renderQueuePreview(r);
+    const s = r.summary;
+    addLog(
+      `遗留队列核对：输入 ${s.input_count} 条 / 唯一编号 ${s.unique_event_count}；` +
+      `未到账 ${s.pending_count}、已到账 ${s.arrived_count}、冲突 ${s.conflict_count}；` +
+      `可下载 ${s.eligible_count} 条（快照 ${s.snapshot_at}）`,
+      s.conflict_count > 0 ? "busy" : "ok"
+    );
+    if (!silent) {
+      toast(
+        `核对完成：可补报 ${s.eligible_count} 条 · 已到账 ${s.arrived_count} 条 · 冲突 ${s.conflict_count} 条`,
+        s.conflict_count > 0 ? "busy" : "ok",
+        5600
+      );
+    }
+    return r;
+  } catch (err) {
+    showQueueError(`核对失败：${err.message}`);
+    addLog(`遗留队列核对失败：${err.message}`, "err");
+    toast(err.message, "err", 6000);
+    return null;
+  } finally {
+    btn.textContent = oldText;
+    btn.disabled = !state.queue.gateOpen;
+  }
+}
+
+async function queueDownload() {
+  let items;
+  try {
+    items = parseQueueText();
+  } catch (err) {
+    showQueueError(err.message);
+    return;
+  }
+  const btn = $("#btn-queue-download");
+  btn.disabled = true;
+  const oldText = btn.textContent;
+  btn.textContent = "重新核对并生成…";
+  try {
+    const resp = await fetch("/api/queue/download", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Accept": "application/json" },
+      body: JSON.stringify(items),
+    });
+    if (!resp.ok) {
+      let msg = `HTTP ${resp.status}`;
+      try {
+        const data = await resp.json();
+        if (data && data.error) msg = data.error;
+      } catch (_) { /* 非 JSON 错误体 */ }
+      throw new Error(msg);
+    }
+    const blob = await resp.blob();
+    const disposition = resp.headers.get("Content-Disposition") || "";
+    const match = /filename\*?=(?:UTF-8'')?["']?([^;"']+)/i.exec(disposition);
+    const filename = match ? decodeURIComponent(match[1]) : "legacy-requeue.json";
+    const count = resp.headers.get("X-Queue-Eligible-Count");
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+
+    addLog(`已下载补报清单 ${filename}：下载时按两库同一时点重新核对，含 ${count ?? "?"} 条未到账无冲突请求`, "ok");
+    toast(`已下载 ${filename}（${count ?? "?"} 条）；清单已按两库最新台账重新核对`, "ok", 5600);
+    // 下载用的是最新快照；顺手把预览表刷新到同一时点，保持页面与文件一致。
+    await queuePreview({ silent: true });
+  } catch (err) {
+    showQueueError(`下载补报清单失败：${err.message}`);
+    addLog(`下载补报清单失败：${err.message}`, "err");
+    toast(err.message, "err", 6000);
+  } finally {
+    btn.textContent = oldText;
+    btn.disabled = !state.queue.gateOpen || !state.queue.preview;
+  }
+}
+
+async function queueCopy() {
+  const r = state.queue.preview;
+  if (!r || !r.eligible.length) {
+    toast("当前没有可复制的补报清单", "busy");
+    return;
+  }
+  const text = JSON.stringify(r.eligible, null, 2);
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(`已复制 ${r.eligible.length} 条补报请求 JSON（与下载文件同构）`, "ok");
+    addLog(`复制补报清单 JSON ${r.eligible.length} 条`, "info");
+  } catch (_) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand("copy");
+      toast(`已复制 ${r.eligible.length} 条补报请求 JSON（兼容方式）`, "ok");
+    } catch (e) {
+      toast("复制失败，请展开下方 JSON 手动全选复制", "err", 6000);
+    }
+    ta.remove();
+  }
+}
+
+function bindQueueEvents() {
+  $("#btn-queue-preview").addEventListener("click", () => queuePreview());
+  $("#btn-queue-download").addEventListener("click", () => queueDownload());
+  $("#btn-queue-copy").addEventListener("click", () => queueCopy());
+  $("#btn-queue-sample").addEventListener("click", () => {
+    $("#queue-input").value = JSON.stringify(QUEUE_SAMPLE, null, 2);
+    $("#queue-stale-hint").hidden = true;
+    addLog("已填入示例遗留队列（12 条：6 条种子已到账样例 + 同值重复 + 队列冲突 + 台账异值）", "info");
+    toast("已填入示例队列：可先点「生成示例流量」再核对；evt-ledger-mismatch 可在①区以 500B 上报后重核", "info", 7000);
+  });
+  $("#btn-queue-clear").addEventListener("click", () => {
+    $("#queue-input").value = "";
+    state.queue.preview = null;
+    state.queue.previewText = "";
+    $("#queue-summary").innerHTML =
+      `<div class="queue-sum-empty muted">尚未核对。粘贴队列后点击「核对预览」。</div>`;
+    $("#queue-table tbody").innerHTML =
+      `<tr><td colspan="7" class="muted">粘贴队列并核对后，这里逐条显示结论。</td></tr>`;
+    $("#queue-eligible-json").textContent = "（核对后显示）";
+    $("#queue-result").hidden = true;
+    $("#queue-stale-hint").hidden = true;
+    $("#btn-queue-download").disabled = true;
+    $("#btn-queue-copy").disabled = true;
+    addLog("遗留队列输入与核对结果已清空", "info");
+  });
+  $("#queue-input").addEventListener("input", () => {
+    if (state.queue.preview && $("#queue-input").value !== state.queue.previewText) {
+      const hint = $("#queue-stale-hint");
+      hint.hidden = false;
+      hint.textContent = "队列内容已修改且与上次预览不同：请重新点「核对预览」；也可直接点「下载补报清单」（服务端会按当前文本重新核对）。";
+    }
+  });
+}
+
 /* ------------------------------------------------------------ refresh loops */
 function refreshData() {
   return Promise.all([loadTotalsTable(), loadLedger()]);
@@ -588,6 +911,7 @@ function bindEvents() {
       toast(`示例流量已生成（${inserted} 条新增量）`, "ok");
       await refreshState();
       await refreshData();
+      markQueueLedgerChanged("生成了示例流量");
     } catch (err) {
       toast(`生成示例失败：${err.message}`, "err");
       addLog(`生成示例失败：${err.message}`, "err");
@@ -607,6 +931,7 @@ function bindEvents() {
       toast("演练数据已重置", "ok");
       await refreshState();
       await refreshData();
+      markQueueLedgerChanged("演练数据已重置，台账已清空重建");
     } catch (err) {
       toast(`重置失败：${err.message}`, "err", 6000);
     }
@@ -635,6 +960,8 @@ function bindEvents() {
     if (!btn) return;
     retireAction(btn.dataset.opAction, btn.dataset.opId, btn);
   });
+
+  bindQueueEvents();
 }
 
 async function init() {

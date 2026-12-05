@@ -49,3 +49,17 @@ class RetirementFault(DrillError):
 
     http_status = 500
     code = "RETIREMENT_FAULT"
+
+
+class QueueGateError(DrillError):
+    """遗留队列核对在当前退役/路由状态下不可用（需双分片正常且未发起退役）。"""
+
+    http_status = 409
+    code = "QUEUE_GATE"
+
+
+class LedgerReadError(DrillError):
+    """核对时 A/B 任一台账库无法完整读取（缺失/损坏/查询失败）。"""
+
+    http_status = 500
+    code = "LEDGER_READ_ERROR"

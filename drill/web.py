@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
+import time
 from pathlib import Path
 from typing import Any
 
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, Response, jsonify, render_template, request
 
 from .config import SHARD_NAMES, load_config
 from .errors import (
@@ -14,6 +16,13 @@ from .errors import (
     NotFoundError,
     SwitchBusy,
     ValidationError,
+)
+from .queue import (
+    classify_queue,
+    ensure_queue_gate,
+    extract_queue_items,
+    read_ledger_snapshot,
+    reconcile_queue,
 )
 from .retirement import RetirementManager
 from .storage import Coordinator, ShardStore, new_event_id, now_iso
@@ -227,6 +236,47 @@ def create_app(data_dir: str | Path | None = None) -> Flask:
             rows = [r for r in rows if r["artifact"] == artifact]
         rows.sort(key=lambda r: (r.get("created_at", ""), int(r.get("_rowid", 0))), reverse=True)
         return jsonify({"ok": True, "count": len(rows[:limit]), "items": rows[:limit]})
+
+    # ------------------------------------------------- legacy queue reconcile
+    @app.post("/api/queue/preview")
+    def queue_preview():
+        """核对遗留队列：去重/冲突判定 + 按两库同一时点台账标注到账状态。
+
+        请求体为上报请求 JSON 数组（最多 100 条，每条含 event_id），
+        也接受 ``{"items": [...]}``。只读核对，不写入任何台账。
+        """
+        payload = request.get_json(silent=True)
+        return jsonify(reconcile_queue(manager, payload))
+
+    @app.post("/api/queue/download")
+    def queue_download():
+        """下载补报清单：下载时刻用两库最新同一时点快照重新核对。
+
+        只输出 ``pending``（未到账且无冲突）的首见请求对象，JSON 数组形态
+        与 ``POST /api/report`` 请求一致，可直接用于补报。
+        """
+        payload = request.get_json(silent=True)
+        items = extract_queue_items(payload)
+        ensure_queue_gate(manager)
+        snapshot = read_ledger_snapshot(store)
+        result = classify_queue(items, snapshot)
+
+        body = json.dumps(result["eligible"], ensure_ascii=False, indent=2)
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+        filename = f"legacy-requeue-{stamp}.json"
+        resp = Response(body, mimetype="application/json; charset=utf-8")
+        resp.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+        resp.headers["X-Queue-Eligible-Count"] = str(result["summary"]["eligible_count"])
+        resp.headers["X-Queue-Snapshot-At"] = result["summary"]["snapshot_at"]
+        resp.headers["X-Queue-Status-Counts"] = json.dumps(
+            {
+                "arrived": result["summary"]["arrived_count"],
+                "pending": result["summary"]["pending_count"],
+                "conflict": result["summary"]["conflict_count"],
+            },
+            ensure_ascii=False,
+        )
+        return resp
 
     # ------------------------------------------------------------ retirement
     @app.post("/api/retire/start")

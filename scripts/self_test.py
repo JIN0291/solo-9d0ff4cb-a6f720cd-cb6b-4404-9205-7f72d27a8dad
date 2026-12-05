@@ -66,6 +66,58 @@ def get_text(base: str, path: str, timeout: float = 10.0) -> str:
         return resp.read().decode("utf-8")
 
 
+def http_raw(base: str, path: str, raw: bytes, content_type: str = "application/json",
+             timeout: float = 30.0):
+    """发送原始请求体（用于非法 JSON 等校验用例），返回 (status, json-or-raw)。"""
+    req = urllib.request.Request(
+        base + path, data=raw,
+        headers={"Content-Type": content_type, "Accept": "application/json"}, method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            try:
+                return resp.status, json.loads(body)
+            except json.JSONDecodeError:
+                return resp.status, {"raw": body}
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        try:
+            return exc.code, json.loads(body)
+        except json.JSONDecodeError:
+            return exc.code, {"raw": body}
+
+
+def http_download(base: str, path: str, body, timeout: float = 30.0):
+    """POST 下载类接口：返回 (status, headers(dict), parsed-json)。"""
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        base + path, data=data,
+        headers={"Content-Type": "application/json", "Accept": "application/json"}, method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            try:
+                payload = json.loads(raw)
+            except json.JSONDecodeError:
+                payload = {"raw": raw}
+            return resp.status, {k: v for k, v in resp.headers.items()}, payload
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            payload = {"raw": raw}
+        return exc.code, {k: v for k, v in exc.headers.items()}, payload
+
+
+def sha256_file(path: Path) -> str:
+    import hashlib
+
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 class Checker:
     def __init__(self, name: str):
         self.name = name
@@ -570,6 +622,229 @@ def scenario_abort_window(s: Server, c: Checker):
     s.req("POST", f"/api/retire/{op2['id']}/fail", {})
 
 
+def scenario_queue_reconcile(s: Server, c: Checker):
+    print("\n=== 场景 5：遗留队列核对（同号去重/队列内冲突/台账异值/预览后入账/下载重核/门禁/读不全）===")
+    # 台账基线：两条同值已入账（分落 A/B），一条将被队列“谎报”为不同字节。
+    s.req("POST", "/api/report", {"entry": "a", "artifact": "q-art-alpha", "bytes": 1000, "event_id": "q-arr-a"})
+    s.req("POST", "/api/report", {"entry": "b", "artifact": "q-art-beta", "bytes": 2000, "event_id": "q-arr-b"})
+    s.req("POST", "/api/report", {"entry": "a", "artifact": "q-art-ledger-x", "bytes": 500, "event_id": "q-ledger-mismatch"})
+
+    # 9 条输入 / 7 个唯一编号：
+    #  - q-arr-a/b 与两库同值 -> 已到账
+    #  - q-pend-1 出现两次且载荷完全相同 -> 保留第一条（含其 note 字段），折叠副本
+    #  - q-pend-2/q-pend-3 两库均无 -> 未到账
+    #  - q-conf-queue 同号异值（400 vs 401）-> 队列内冲突
+    #  - q-ledger-mismatch 队列写 999，台账 A 为 500 -> 台账同号异值冲突
+    queue = [
+        {"event_id": "q-arr-a", "entry": "a", "artifact": "q-art-alpha", "bytes": 1000, "note": "台账A"},
+        {"event_id": "q-arr-b", "entry": "b", "artifact": "q-art-beta", "bytes": 2000},
+        {"event_id": "q-pend-1", "entry": "a", "artifact": "q-art-gamma", "bytes": 300, "note": "首见请求"},
+        {"event_id": "q-pend-1", "entry": "a", "artifact": "q-art-gamma", "bytes": 300, "note": "同值副本应被折叠"},
+        {"event_id": "q-pend-2", "entry": "b", "artifact": "q-art-delta", "bytes": 777},
+        {"event_id": "q-pend-3", "entry": "a", "artifact": "q-art-epsilon", "bytes": 4242},
+        {"event_id": "q-conf-queue", "entry": "a", "artifact": "q-art-zeta", "bytes": 400},
+        {"event_id": "q-conf-queue", "entry": "b", "artifact": "q-art-zeta", "bytes": 401},
+        {"event_id": "q-ledger-mismatch", "entry": "a", "artifact": "q-art-ledger-x", "bytes": 999},
+    ]
+
+    # ---- 5.1 预览核对（同时验证只读：核对前后分片文件哈希不变）----
+    hashes_before = {n: sha256_file(s.data_dir / f"shard_{n}.db") for n in ("a", "b")}
+    names_before = sorted(p.name for p in s.data_dir.iterdir())
+    prev = s.req("POST", "/api/queue/preview", queue)
+    hashes_after = {n: sha256_file(s.data_dir / f"shard_{n}.db") for n in ("a", "b")}
+    names_after = sorted(p.name for p in s.data_dir.iterdir())
+    c.check(hashes_before == hashes_after, "预览核对前后 shard_a/shard_b 文件字节哈希不变（只读）")
+    c.check(names_before == names_after and not [p for p in names_after if "shard_" in p and ("-wal" in p or "-shm" in p)],
+            "只读核对不产生 -wal/-shm 等新文件")
+
+    sm = prev["summary"]
+    c.check(
+        sm["input_count"] == 9 and sm["unique_event_count"] == 7
+        and sm["duplicate_rows_collapsed"] == 2,
+        f"队列解析：9 条输入 / 7 个唯一编号 / 折叠 2 条非首见（实际 {sm['input_count']}/{sm['unique_event_count']}/{sm['duplicate_rows_collapsed']}）",
+    )
+    c.check(
+        sm["arrived_count"] == 2 and sm["pending_count"] == 3
+        and sm["conflict_count"] == 2 and sm["eligible_count"] == 3
+        and sm["queue_conflict_groups"] == 1 and sm["ledger_conflict_groups"] == 1,
+        f"预览分类计数：到账 2 / 未到账 3 / 冲突 2（队列 1+台账 1）/ 可下载 3（实际 {sm}）",
+    )
+    c.check(prev["gate"] == {"mode": "dual", "active_op_id": "", "shards": ["a", "b"]},
+            f"预览回传门禁状态为 dual 且无活动退役（{prev['gate']}）")
+    c.check(prev["summary"]["read_shards"] == ["a", "b"] and bool(prev["summary"]["snapshot_at"]),
+            "核对基于 A/B 两库同一快照时点")
+
+    by_id = {it["event_id"]: it for it in prev["items"]}
+    c.check([it["status"] for it in prev["items"] if it["event_id"] == "q-arr-a"][0] == "arrived"
+            and by_id["q-arr-a"]["ledger_matches"][0]["shard"] == "a",
+            "q-arr-a 与 A 库同号同值 -> 已到账，命中 shard_a")
+    c.check(by_id["q-arr-b"]["status"] == "arrived" and by_id["q-arr-b"]["ledger_matches"][0]["shard"] == "b",
+            "q-arr-b 与 B 库同号同值 -> 已到账，命中 shard_b")
+    p1 = by_id["q-pend-1"]
+    c.check(p1["status"] == "pending" and p1["eligible"] is True and p1["queue_copy_count"] == 2
+            and p1["request"].get("note") == "首见请求" and p1["index"] == 2,
+            "q-pend-1 同号同值副本折叠、保留第一条（index=2，原始 note 保留）")
+    c.check(by_id["q-pend-2"]["status"] == "pending" and by_id["q-pend-3"]["status"] == "pending",
+            "q-pend-2/q-pend-3 两库无记录 -> 未到账")
+    cq = by_id["q-conf-queue"]
+    c.check(cq["status"] == "conflict" and cq["queue_conflict"] is True and cq["eligible"] is False
+            and [v["bytes"] for v in cq["queue_variants"]] == [400, 401],
+            "队列内同号异值 q-conf-queue（400/401）标为冲突且不可下载")
+    lm = by_id["q-ledger-mismatch"]
+    c.check(lm["status"] == "conflict" and lm["queue_conflict"] is False
+            and len(lm["ledger_mismatches"]) == 1
+            and lm["ledger_mismatches"][0]["shard"] == "a"
+            and lm["ledger_mismatches"][0]["bytes"] == 500
+            and lm["ledger_matches"] == [],
+            "与台账同号异值 q-ledger-mismatch（队列 999 vs shard_a 500）标为冲突")
+    c.check(
+        [x["event_id"] for x in prev["eligible"]] == ["q-pend-1", "q-pend-2", "q-pend-3"],
+        f"预览 eligible 顺序为首见顺序的 3 条未到账（实际 {[x['event_id'] for x in prev['eligible']]}）",
+    )
+    c.check(prev["eligible"][0] == queue[2] and prev["eligible"][1] == queue[4]
+            and prev["eligible"][2] == queue[5],
+            "预览清单对象与队列首见请求逐字段一致（格式沿用上报 JSON）")
+
+    # ---- 5.2 预览后值班员通过真实上报把 q-pend-1 入账（真实上报照常入账）----
+    st, rep = http("POST", s.base, "/api/report", {
+        "entry": "a", "artifact": "q-art-gamma", "bytes": 300,
+        "event_id": "q-pend-1", "note": "预览后按清单真实补报",
+    })
+    c.check(st == 201 and rep.get("accounted") is True and rep.get("routed_to") == "a"
+            and rep.get("duplicate") is False,
+            f"预览后 q-pend-1 经 /api/report 真实入账 shard_a（status={st}）")
+    _, inc = http("GET", s.base, "/api/increments?limit=200")
+    c.check(any(r["event_id"] == "q-pend-1" and int(r["bytes"]) == 300 for r in inc["items"]),
+            "台账中可查到预览后新增的 q-pend-1")
+
+    # ---- 5.3 更新预览：同一队列重新核对，q-pend-1 变为已到账 ----
+    prev2 = s.req("POST", "/api/queue/preview", queue)
+    sm2 = prev2["summary"]
+    c.check(sm2["arrived_count"] == 3 and sm2["pending_count"] == 2
+            and sm2["conflict_count"] == 2 and sm2["eligible_count"] == 2,
+            f"预览后新增入账再核对：到账 3 / 未到账 2 / 冲突 2 / 可下载 2（实际 {sm2}）")
+    c.check({it["event_id"]: it["status"] for it in prev2["items"]}["q-pend-1"] == "arrived",
+            "重新预览时 q-pend-1 已识别为已到账")
+
+    # ---- 5.4 下载：用同一队列，下载时刻按两库最新快照重新核对 ----
+    hash_b_before_dl = sha256_file(s.data_dir / "shard_b.db")
+    st, headers, dl = http_download(s.base, "/api/queue/download", queue)
+    hash_b_after_dl = sha256_file(s.data_dir / "shard_b.db")
+    c.check(st == 200 and isinstance(dl, list), f"下载接口返回 200 JSON 数组（status={st}）")
+    c.check(headers.get("Content-Disposition", "").startswith('attachment; filename="legacy-requeue-')
+            and headers.get("Content-Type", "").startswith("application/json"),
+            f"下载响应为附件 JSON（Content-Disposition={headers.get('Content-Disposition')!r}）")
+    c.check(headers.get("X-Queue-Eligible-Count") == "2",
+            f"下载响应头携带重新核对后的可补报条数=2（实际 {headers.get('X-Queue-Eligible-Count')}）")
+    c.check([x["event_id"] for x in dl] == ["q-pend-2", "q-pend-3"],
+            f"下载清单只含下载时刻仍未到账且无冲突的 q-pend-2/q-pend-3（实际 {[x.get('event_id') for x in dl]}）")
+    c.check(dl[0] == queue[4] and dl[1] == queue[5] and all("event_id" in x for x in dl),
+            "下载条目沿用队列首见上报请求 JSON（含 entry/artifact/bytes 等原字段）")
+    c.check(hash_b_before_dl == hash_b_after_dl, "下载的重新核对同样只读，shard_b 哈希不变")
+
+    # ---- 5.5 名单有变：直接用新队列调用下载，得到新清单 ----
+    queue_new = [
+        {"event_id": "q-pend-2", "entry": "b", "artifact": "q-art-delta", "bytes": 777},
+        {"event_id": "q-new-1", "entry": "a", "artifact": "q-art-eta", "bytes": 123},
+        {"event_id": "q-pend-1", "entry": "a", "artifact": "q-art-gamma", "bytes": 300},
+    ]
+    st, headers, dl_new = http_download(s.base, "/api/queue/download", queue_new)
+    c.check(st == 200 and [x["event_id"] for x in dl_new] == ["q-pend-2", "q-new-1"],
+            f"名单更新后直接下载得到新清单（q-pend-1 已到账被剔除；实际 {[x.get('event_id') for x in dl_new]}）")
+    prev_new = s.req("POST", "/api/queue/preview", {"items": queue_new})
+    c.check(prev_new["summary"]["eligible_count"] == 2
+            and [x["event_id"] for x in prev_new["eligible"]] == ["q-pend-2", "q-new-1"],
+            "预览接口同时接受 {\"items\": [...]} 包装且结果一致")
+
+    # ---- 5.6 输入校验 ----
+    bad_inputs = [
+        ({"not": "an array"}, "请求体不是数组/items"),
+        ({"items": "nope"}, "items 不是数组"),
+        ([], "空数组"),
+        ([{"artifact": "a", "bytes": 1}], "缺 event_id"),
+        ([{"event_id": "z", "artifact": "  ", "bytes": 1}], "空 artifact"),
+        ([{"event_id": "z", "artifact": "a", "bytes": -3}], "负字节"),
+        ([{"event_id": "z", "artifact": "a", "bytes": "xx"}], "非整数字节"),
+        ([{"event_id": "z", "artifact": "a", "bytes": 1} for _ in range(101)], "超过 100 条"),
+        ("not-a-json-array", "字符串体"),
+    ]
+    for bad, label in bad_inputs:
+        if isinstance(bad, str):
+            st, d = http_raw(s.base, "/api/queue/preview", bad.encode("utf-8"))
+        else:
+            st, d = http("POST", s.base, "/api/queue/preview", bad)
+        c.check(st == 400 and d.get("code") == "VALIDATION_ERROR",
+                f"队列输入校验拒绝（{label}）-> HTTP {st}/{d.get('code')}")
+    st, d = http_raw(s.base, "/api/queue/preview", b'[{bad json,,')
+    c.check(st == 400 and d.get("code") == "VALIDATION_ERROR", f"非法 JSON 文本 -> 400（实际 {st}）")
+
+    # ---- 5.7 门禁：发起退役（paused）期间核对被拒；失败回滚后恢复 ----
+    op = s.req("POST", "/api/retire/start", {"target": "a"})["op"]
+    c.check(op["phase"] == "paused", "队列门禁测试：退役停在 paused 检查点（模式仍 dual）")
+    st, d = http("POST", s.base, "/api/queue/preview", queue)
+    c.check(st == 409 and d.get("code") == "QUEUE_GATE",
+            f"存在活动退役（paused）时预览返回 409 QUEUE_GATE（实际 {st}/{d.get('code')}）")
+    st, _h, d2 = http_download(s.base, "/api/queue/download", queue)
+    c.check(st == 409 and d2.get("code") == "QUEUE_GATE", "门禁关闭时下载同样返回 409 QUEUE_GATE")
+    fop = s.req("POST", f"/api/retire/{op['id']}/fail", {"reason": "队列场景：模拟失败回滚"})["op"]
+    c.check(fop["phase"] == "failed", "paused 模拟失败 -> failed 并回滚")
+    snap = s.req("GET", "/api/state")
+    c.check(snap["mode"] == "dual" and snap["active_op"] is None, "回滚后模式 dual、无活动操作")
+    st, d = http("POST", s.base, "/api/queue/preview", queue)
+    c.check(st == 200 and d["summary"]["eligible_count"] == 2,
+            f"退役失败回滚、双分片恢复后队列核对门禁重新打开（status={st}）")
+
+    # ---- 5.8 门禁：退役成功生效（retired 单库）后核对被拒 ----
+    op2 = s.req("POST", "/api/retire/start", {"target": "a"})["op"]
+    s.req("POST", f"/api/retire/{op2['id']}/resume", {"switch_delay_ms": 300})
+    done = s.wait_phase(op2["id"])
+    c.require(done["phase"] == "completed", f"队列门禁测试：退役成功（{done.get('error')}）")
+    snap = s.req("GET", "/api/state")
+    c.check(snap["mode"] == "retired", "退役生效后模式 retired")
+    st, d = http("POST", s.base, "/api/queue/preview", queue)
+    c.check(st == 409 and d.get("code") == "QUEUE_GATE",
+            f"retired 单库阶段队列核对返回 409 QUEUE_GATE（实际 {st}/{d.get('code')}）")
+
+    # ---- 5.9 任一库读不全即报错（独立临时服务：缺文件 / 库损坏）----
+    bad = Server("queue-badread")
+    try:
+        missing = bad.data_dir / "shard_a.db"
+        hidden = bad.data_dir / "shard_a.db.hidden"
+        missing.rename(hidden)
+        st, d = http("POST", bad.base, "/api/queue/preview",
+                     [{"event_id": "z1", "entry": "a", "artifact": "q", "bytes": 1}])
+        c.check(st == 500 and d.get("code") == "LEDGER_READ_ERROR",
+                f"shard_a.db 缺失时核对报错 500 LEDGER_READ_ERROR（实际 {st}/{d.get('code')}: {d.get('error')}）")
+        hidden.rename(missing)
+
+        (bad.data_dir / "shard_b.db").write_bytes(b"this-is-not-a-sqlite-database!!" * 8)
+        st, d = http("POST", bad.base, "/api/queue/preview",
+                     [{"event_id": "z1", "entry": "a", "artifact": "q", "bytes": 1}])
+        c.check(st == 500 and d.get("code") == "LEDGER_READ_ERROR",
+                f"shard_b.db 损坏时核对报错 500 LEDGER_READ_ERROR（实际 {st}/{d.get('code')}）")
+        st, _h, d2 = http_download(bad.base, "/api/queue/download",
+                                    [{"event_id": "z1", "entry": "a", "artifact": "q", "bytes": 1}])
+        c.check(st == 500 and d2.get("code") == "LEDGER_READ_ERROR",
+                "下载路径遇到损坏库同样 500 LEDGER_READ_ERROR，不产出清单")
+    finally:
+        bad.cleanup()
+
+    # ---- 5.10 页面与静态资源包含新功能入口 ----
+    html = get_text(s.base, "/")
+    c.check("遗留队列核对" in html and 'id="queue-input"' in html
+            and 'id="btn-queue-preview"' in html and 'id="btn-queue-download"' in html
+            and "/static/app.js" in html,
+            "演练页包含遗留队列核对区块、输入框、预览/下载按钮与前端资源引用")
+    js = get_text(s.base, "/static/app.js")
+    c.check("/api/queue/preview" in js and "/api/queue/download" in js
+            and "tag-q-${it.status}" in js and "下载补报清单" in js
+            and "renderQueueGate" in js and "queueDownload" in js,
+            "app.js 包含队列预览/下载/状态标签/门禁渲染逻辑")
+    css = get_text(s.base, "/static/styles.css")
+    c.check("queue-textarea" in css and "tag-q-arrived" in css and "tag-q-conflict" in css,
+            "styles.css 包含队列区块与三种状态标签样式")
+
+
 # ------------------------------------------------------- external base smoke
 
 
@@ -616,6 +891,40 @@ def smoke_against(base: str, c: Checker):
     _, q = http("GET", base, f"/api/totals?artifact={art}")
     c.check(q["total_bytes"] == 465 and q["unique_events"] == 4,
             f"冒烟：失败后总量=465/4（100+200+77+88，实际 {q['total_bytes']}/{q['unique_events']}）")
+
+    # 遗留队列核对在线冒烟：复用本次已入账的 4 个事件编号
+    deadline = time.time() + 10
+    snap = {}
+    while time.time() < deadline:
+        _, snap = http("GET", base, "/api/state")
+        if snap.get("mode") == "dual" and not snap.get("active_op"):
+            break
+        time.sleep(0.2)
+    c.check(snap.get("mode") == "dual" and not snap.get("active_op"),
+            f"冒烟：队列核对前门禁恢复 dual 且无活动退役（mode={snap.get('mode')}）")
+    queue = [
+        {"event_id": f"{tag}-a0", "entry": "a", "artifact": art, "bytes": 100},
+        {"event_id": f"{tag}-b0", "entry": "b", "artifact": art, "bytes": 200},
+        {"event_id": f"{tag}-qpend", "entry": "a", "artifact": art, "bytes": 123},
+        {"event_id": f"{tag}-qpend", "entry": "a", "artifact": art, "bytes": 123},
+        {"event_id": f"{tag}-qconf", "entry": "a", "artifact": art, "bytes": 1},
+        {"event_id": f"{tag}-qconf", "entry": "b", "artifact": art, "bytes": 2},
+    ]
+    st, d = http("POST", base, "/api/queue/preview", queue)
+    c.check(st == 200 and d.get("ok") is True, f"冒烟：队列预览 200（status={st}）")
+    if st == 200:
+        sm = d["summary"]
+        c.check(sm["input_count"] == 6 and sm["unique_event_count"] == 4
+                and sm["arrived_count"] == 2 and sm["pending_count"] == 1
+                and sm["conflict_count"] == 1 and sm["eligible_count"] == 1,
+                f"冒烟：队列分类 6 输入/4 编号/到账2/未到账1/冲突1/可下载1（实际 {sm}）")
+        c.check([x["event_id"] for x in d["eligible"]] == [f"{tag}-qpend"],
+                "冒烟：同值重复折叠后仅未到账首条进入清单")
+        st2, _h, dl = http_download(base, "/api/queue/download", queue)
+        c.check(st2 == 200 and isinstance(dl, list)
+                and [x["event_id"] for x in dl] == [f"{tag}-qpend"],
+                f"冒烟：下载清单按最新台账重核后仍只有 {tag}-qpend（status={st2}）")
+
     print("  在线冒烟完成。注意：移库+重启验证请使用默认自托管模式（脚本会拉起子进程）。")
 
 
@@ -639,6 +948,7 @@ def run_self_hosted() -> int:
         ("switch-success", scenario_switch_success),
         ("failure-rollback", scenario_failure),
         ("abort-window", scenario_abort_window),
+        ("queue-reconcile", scenario_queue_reconcile),
     ]
     for name, fn in scenarios:
         c = Checker(name)

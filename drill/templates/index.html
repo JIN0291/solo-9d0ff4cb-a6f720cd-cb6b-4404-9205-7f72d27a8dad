@@ -117,10 +117,75 @@
       </article>
     </section>
 
+    <!-- 遗留队列补报核对 -->
+    <section class="card queue-card" id="queue-card">
+      <div class="card-head">
+        <h2>③ 遗留队列核对 · 应补报清单（下载进程故障后）</h2>
+        <span class="hint">粘贴由现有上报请求组成的 JSON 数组（最多 100 条，每条带 event_id）· 按编号核对 A/B 两库 · 核对对实际台账只读</span>
+      </div>
+
+      <div id="queue-gate-banner" class="queue-gate-banner" hidden></div>
+
+      <div class="queue-layout">
+        <div class="queue-input-col">
+          <label class="queue-label" for="queue-input">遗留队列 JSON 数组
+            <span class="hint">元素与「① 上报字节增量」请求同构：event_id / entry / artifact / bytes / note 等字段原样保留到下载清单</span>
+          </label>
+          <textarea id="queue-input" class="queue-textarea" spellcheck="false" rows="11"
+            placeholder='[
+  {"event_id":"evt-legacy-001","entry":"a","artifact":"ci-build-1024/app-linux-x64.tar.gz","bytes":18432000},
+  {"event_id":"evt-legacy-002","entry":"b","artifact":"ci-cache/node-modules.tar.zst","bytes":96500000}
+]'></textarea>
+          <div class="queue-actions">
+            <button class="btn btn-primary" id="btn-queue-preview" type="button">🔍 核对预览</button>
+            <button class="btn btn-warn" id="btn-queue-download" type="button" disabled>⬇ 下载补报清单</button>
+            <button class="btn btn-ghost" id="btn-queue-copy" type="button" disabled>📋 复制清单 JSON</button>
+            <button class="btn btn-ghost btn-sm" id="btn-queue-sample" type="button">填入示例队列</button>
+            <button class="btn btn-danger-ghost btn-sm" id="btn-queue-clear" type="button">清空</button>
+          </div>
+          <div id="queue-stale-hint" class="queue-stale-hint" hidden></div>
+        </div>
+
+        <div class="queue-side-col">
+          <div id="queue-summary" class="queue-summary">
+            <div class="queue-sum-empty muted">尚未核对。粘贴队列后点击「核对预览」。</div>
+          </div>
+          <div class="queue-rules">
+            <b>判定规则</b>
+            <ul>
+              <li>队列内同号且制品、字节数都相同：<b>保留第一条</b>，后续同值副本折叠。</li>
+              <li>队列内同号异值，或与 A/B 台账同号异值 → <span class="tag tag-q-conflict">冲突</span>，不进清单。</li>
+              <li>同号同值且两库已入账 → <span class="tag tag-q-arrived">已到账</span>。</li>
+              <li>其余为 <span class="tag tag-q-pending">未到账</span>；只有「未到账且无冲突」进入下载清单。</li>
+              <li>下载时按两库<b>同一时点</b>快照重新核对：预览后若已真实上报入账，下载会自动剔除。</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+
+      <div class="table-wrap queue-table-wrap">
+        <table class="data-table" id="queue-table">
+          <thead>
+            <tr>
+              <th class="num">#</th><th>event_id</th><th>制品</th><th class="num">字节</th>
+              <th>队列内同号</th><th>A / B 台账核对</th><th>结论 / 说明</th>
+            </tr>
+          </thead>
+          <tbody><tr><td colspan="7" class="muted">粘贴队列并核对后，这里逐条显示结论。</td></tr></tbody>
+        </table>
+      </div>
+
+      <details class="queue-json-details" id="queue-json-details">
+        <summary>可补报清单 JSON（预览时点；点「下载」时会按两库最新同一时点数据重新核对）</summary>
+        <pre class="json-pre" id="queue-eligible-json">（核对后显示）</pre>
+      </details>
+      <div id="queue-result" class="result-box muted" hidden></div>
+    </section>
+
     <!-- 退役编排 -->
     <section class="card retire-card">
       <div class="card-head">
-        <h2>③ 退役指定分片（演练值班员操作）</h2>
+        <h2>④ 退役指定分片（演练值班员操作）</h2>
         <span class="hint">流程：开始退役 → 停在生效前暂停点（可查询/上报）→ 继续切换 或 模拟失败 → 成功后移走退役库并重启</span>
       </div>
 
@@ -157,7 +222,7 @@
     <!-- 台账 + 客户端日志 -->
     <section class="grid-2">
       <article class="card">
-        <div class="card-head"><h2>④ 已入账增量台账（最近 40 条）</h2><button class="btn btn-ghost btn-sm" id="btn-refresh-ledger" type="button">刷新</button></div>
+        <div class="card-head"><h2>⑤ 已入账增量台账（最近 40 条）</h2><button class="btn btn-ghost btn-sm" id="btn-refresh-ledger" type="button">刷新</button></div>
         <div class="table-wrap ledger-wrap">
           <table class="data-table" id="ledger-table">
             <thead><tr><th>入账时间 UTC</th><th>入口</th><th>物理库</th><th>制品</th><th class="num">字节</th><th>event_id</th></tr></thead>
